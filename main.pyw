@@ -1,12 +1,17 @@
-# file: yt_downloader_server.py
+# file: yt_dlp_host.pyw  (YT-DLP Bridge backend, v3)
 import asyncio
 import websockets
 import json
 import yt_dlp
 import os
+import re
 import time
+import logging
 from datetime import datetime
 from typing import Dict, Any
+
+# Ignore empty/aborted connections (browser preconnects) instead of printing tracebacks
+logging.getLogger("websockets").setLevel(logging.CRITICAL)
 
 HOST = "localhost"
 PORT = 8765
@@ -18,6 +23,10 @@ connected: "set[websockets.WebSocketServerProtocol]" = set()
 downloads: Dict[str, Dict[str, Any]] = {}
 MAIN_LOOP = None
 
+DEFAULT_FORMAT = "mp4"
+DEFAULT_QUALITY = "720p"
+
+
 async def broadcast(message: str):
     stale = []
     for ws in list(connected):
@@ -28,10 +37,12 @@ async def broadcast(message: str):
     for ws in stale:
         connected.discard(ws)
 
+
 def _safe_broadcast_from_thread(payload: dict):
     if MAIN_LOOP is None:
         return
     asyncio.run_coroutine_threadsafe(broadcast(json.dumps(payload)), MAIN_LOOP)
+
 
 def get_download_subfolder():
     """Return folder path based on current date and hour, e.g., 2025-11-02_14"""
@@ -41,20 +52,29 @@ def get_download_subfolder():
     os.makedirs(folder_path, exist_ok=True)
     return folder_path
 
-def run_yt_dlp_download(url: str, video_id: str):
+
+def quality_to_height(quality: str) -> int:
+    digits = re.sub(r"\D", "", str(quality or ""))
+    height = int(digits) if digits else 720
+    return max(144, min(height, 4320))
+
+
+def run_yt_dlp_download(url: str, video_id: str, fmt: str = DEFAULT_FORMAT, quality: str = DEFAULT_QUALITY):
     key = video_id
     start_time = time.time()
+    height = quality_to_height(quality)
     downloads.setdefault(key, {})
     downloads[key].update({
         "videoId": video_id,
         "status": "starting",
+        "format": fmt,
+        "quality": quality,
         "percent": 0.0,
         "downloaded_bytes": 0,
         "total_bytes": None,
         "speed": None,
         "eta": None,
         "filename": None,
-        "title": None,
         "started_at": start_time,
         "finished_at": None,
         "error": None,
@@ -64,16 +84,22 @@ def run_yt_dlp_download(url: str, video_id: str):
         "event": "download_started",
         "videoId": video_id,
         "status": "starting",
+        "format": fmt,
+        "quality": quality,
         "timestamp": int(start_time),
     })
 
     def progress_hook(d):
         try:
             status = d.get("status")
+            info = d.get("info_dict") or {}
+            if info.get("title") and not downloads[key].get("title"):
+                downloads[key]["title"] = info["title"]
+
             if status == "downloading":
                 downloaded = d.get("downloaded_bytes") or 0
-                total = d.get("total_bytes") or None
-                percent = round(float(downloaded)/float(total)*100,2) if total else None
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or None
+                percent = round(float(downloaded) / float(total) * 100, 2) if total else None
                 downloads[key].update({
                     "status": "downloading",
                     "percent": percent,
@@ -87,6 +113,7 @@ def run_yt_dlp_download(url: str, video_id: str):
                     "event": "progress",
                     "videoId": video_id,
                     "status": "downloading",
+                    "title": downloads[key].get("title"),
                     "percent": downloads[key]["percent"],
                     "downloaded_bytes": downloads[key]["downloaded_bytes"],
                     "total_bytes": downloads[key]["total_bytes"],
@@ -106,6 +133,8 @@ def run_yt_dlp_download(url: str, video_id: str):
                     "event": "progress",
                     "videoId": video_id,
                     "status": "extracting",
+                    "title": downloads[key].get("title"),
+                    "percent": 100.0,
                     "filename": filename,
                     "timestamp": int(time.time()),
                 })
@@ -120,19 +149,36 @@ def run_yt_dlp_download(url: str, video_id: str):
     download_folder = get_download_subfolder()
     ydl_opts = {
         "outtmpl": os.path.join(download_folder, "%(title)s.%(ext)s"),
-        "format": "best[height<=360]+bestaudio/best[height<=360]",
-        "merge_output_format": "mp4",
         "noplaylist": True,
         "progress_hooks": [progress_hook],
         "quiet": True,
         "no_warnings": True,
     }
 
+    if fmt == "mp3":
+        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    else:
+        # best video up to the requested height (+ best audio), with fallbacks
+        ydl_opts["format"] = (
+            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+            f"bv*[height<={height}]+ba/"
+            f"b[height<={height}]/b"
+        )
+        ydl_opts["merge_output_format"] = "mp4"
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             title = info.get("title") if isinstance(info, dict) else None
-            filename = ydl.prepare_filename(info) if isinstance(info, dict) else None
+            filename = None
+            if isinstance(info, dict):
+                requested = info.get("requested_downloads") or []
+                filename = (requested[0].get("filepath") if requested else None) or ydl.prepare_filename(info)
             downloads[key].update({
                 "status": "finished",
                 "percent": 100.0,
@@ -144,6 +190,8 @@ def run_yt_dlp_download(url: str, video_id: str):
             _safe_broadcast_from_thread({
                 "event": "download_complete",
                 "videoId": video_id,
+                "status": "finished",
+                "percent": 100.0,
                 "title": title,
                 "filename": filename,
                 "timestamp": int(time.time()),
@@ -161,18 +209,23 @@ def run_yt_dlp_download(url: str, video_id: str):
             "timestamp": int(time.time()),
         })
 
+
 async def handle_client(websocket):
     connected.add(websocket)
     try:
         await websocket.send(json.dumps({"event": "downloads_list", "downloads": downloads}))
         async for message in websocket:
             video_id = None
+            fmt = DEFAULT_FORMAT
+            quality = DEFAULT_QUALITY
             try:
                 payload = json.loads(message)
-                if isinstance(payload, dict) and payload.get("type") == "download":
+                if isinstance(payload, dict) and (payload.get("type") == "download" or "videoId" in payload):
                     video_id = payload.get("videoId")
-                elif isinstance(payload, dict) and "videoId" in payload:
-                    video_id = payload.get("videoId")
+                    fmt = str(payload.get("format") or DEFAULT_FORMAT).lower()
+                    if fmt not in ("mp3", "mp4"):
+                        fmt = DEFAULT_FORMAT
+                    quality = str(payload.get("quality") or DEFAULT_QUALITY).lower()
                 else:
                     await websocket.send(json.dumps({"event": "error", "message": "Unknown JSON payload"}))
                     continue
@@ -184,7 +237,7 @@ async def handle_client(websocket):
                 continue
 
             url = f"https://www.youtube.com/watch?v={video_id}"
-            if downloads.get(video_id, {}).get("status") in ("downloading", "starting"):
+            if downloads.get(video_id, {}).get("status") in ("queued", "starting", "downloading", "extracting"):
                 await websocket.send(json.dumps({"event": "info", "message": "Already downloading", "videoId": video_id}))
                 continue
 
@@ -192,15 +245,19 @@ async def handle_client(websocket):
             downloads[video_id].update({
                 "videoId": video_id,
                 "status": "queued",
+                "format": fmt,
+                "quality": quality,
                 "percent": 0.0,
+                "error": None,
                 "queued_at": time.time(),
             })
             await broadcast(json.dumps({"event": "downloads_list", "downloads": downloads}))
-            asyncio.get_running_loop().create_task(asyncio.to_thread(run_yt_dlp_download, url, video_id))
+            asyncio.get_running_loop().create_task(asyncio.to_thread(run_yt_dlp_download, url, video_id, fmt, quality))
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
         connected.discard(websocket)
+
 
 async def main():
     global MAIN_LOOP
@@ -208,6 +265,7 @@ async def main():
     server = await websockets.serve(handle_client, HOST, PORT)
     print(f"YT-DLP WebSocket server running on ws://{HOST}:{PORT}")
     await server.wait_closed()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
